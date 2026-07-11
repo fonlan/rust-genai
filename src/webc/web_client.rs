@@ -64,6 +64,10 @@ impl WebClient {
 		Ok(response)
 	}
 
+	pub fn request_builder_from_request(&self, request: reqwest::Request) -> RequestBuilder {
+		RequestBuilder::from_parts(self.reqwest_client.clone(), request)
+	}
+
 	pub fn new_req_builder(&self, url: &str, headers: &Headers, content: &Value) -> Result<RequestBuilder> {
 		let method = Method::POST;
 

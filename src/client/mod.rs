@@ -11,6 +11,7 @@ mod client_types;
 mod config;
 mod headers;
 mod model_spec;
+mod request_observer;
 mod service_target;
 mod web_config;
 
@@ -19,6 +20,7 @@ pub use client_types::*;
 pub use config::*;
 pub use headers::*;
 pub use model_spec::*;
+pub use request_observer::*;
 pub use service_target::*;
 pub use web_config::*;
 
