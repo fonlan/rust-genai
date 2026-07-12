@@ -6,7 +6,9 @@ use std::collections::VecDeque;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use crate::ResponseHeadObserver;
 use crate::error::{BoxError, Error as GenaiError};
+use crate::webc::send_streaming_request;
 
 /// WebStream is a simple web stream implementation that splits the stream messages by a given delimiter.
 /// - It is intended to be a pragmatic solution for services that do not adhere to the `text/event-stream` format and content type.
@@ -18,6 +20,7 @@ use crate::error::{BoxError, Error as GenaiError};
 pub struct WebStream {
 	stream_mode: StreamMode,
 	reqwest_builder: Option<RequestBuilder>,
+	response_observer: Option<ResponseHeadObserver>,
 	response_future: Option<Pin<Box<dyn Future<Output = Result<Response, BoxError>> + Send>>>,
 	bytes_stream: Option<Pin<Box<dyn Stream<Item = Result<Bytes, BoxError>> + Send>>>,
 	// If a poll was a partial message, then we keep the previous part
@@ -40,10 +43,15 @@ pub enum StreamMode {
 }
 
 impl WebStream {
-	pub fn new_with_delimiter(reqwest_builder: RequestBuilder, message_delimiter: &'static str) -> Self {
+	pub fn new_with_delimiter(
+		reqwest_builder: RequestBuilder,
+		message_delimiter: &'static str,
+		response_observer: Option<ResponseHeadObserver>,
+	) -> Self {
 		Self {
 			stream_mode: StreamMode::Delimiter(message_delimiter),
 			reqwest_builder: Some(reqwest_builder),
+			response_observer,
 			response_future: None,
 			bytes_stream: None,
 			partial_message: None,
@@ -52,10 +60,11 @@ impl WebStream {
 		}
 	}
 
-	pub fn new_with_sse(reqwest_builder: RequestBuilder) -> Self {
+	pub fn new_with_sse(reqwest_builder: RequestBuilder, response_observer: Option<ResponseHeadObserver>) -> Self {
 		Self {
 			stream_mode: StreamMode::Sse,
 			reqwest_builder: Some(reqwest_builder),
+			response_observer,
 			response_future: None,
 			bytes_stream: None,
 			partial_message: None,
@@ -192,7 +201,12 @@ impl Stream for WebStream {
 			}
 
 			if let Some(reqwest_builder) = this.reqwest_builder.take() {
-				let fut = async move { reqwest_builder.send().await.map_err(|e| Box::new(e) as BoxError) };
+				let response_observer = this.response_observer.take();
+				let fut = async move {
+					send_streaming_request(reqwest_builder, response_observer)
+						.await
+						.map_err(|e| Box::new(e) as BoxError)
+				};
 				this.response_future = Some(Box::pin(fut));
 				continue;
 			}

@@ -183,7 +183,7 @@ impl Adapter for OllamaAdapter {
 		options_set: ChatOptionsSet<'_, '_>,
 	) -> Result<ChatStreamResponse> {
 		let streamer = OllamaStreamer::new(
-			crate::webc::WebStream::new_with_delimiter(reqwest_builder, "\n"),
+			crate::webc::WebStream::new_with_delimiter(reqwest_builder, "\n", options_set.response_head_observer()),
 			model_iden.clone(),
 			options_set,
 		);

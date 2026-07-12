@@ -1,3 +1,4 @@
+use crate::ResponseHeadObserver;
 use crate::error::BoxError;
 use crate::webc::WebStream;
 use futures::Stream;
@@ -24,11 +25,11 @@ pub struct Message {
 }
 
 impl EventSourceStream {
-	pub fn new(reqwest_builder: RequestBuilder) -> Self {
+	pub fn new(reqwest_builder: RequestBuilder, response_observer: Option<ResponseHeadObserver>) -> Self {
 		// SSE event separator is `\n\n`, `\r\n\r\n`, or `\r\r`. WebStream's Sse mode
 		// normalizes CR/CRLF to LF and splits on `\n\n`, so all three forms work.
 		Self {
-			inner: WebStream::new_with_sse(reqwest_builder),
+			inner: WebStream::new_with_sse(reqwest_builder, response_observer),
 			opened: false,
 		}
 	}

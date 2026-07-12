@@ -2,7 +2,8 @@
 
 use crate::adapter::{AdapterKind, ServiceType};
 use crate::resolver::Endpoint;
-use crate::{Error, ModelIden, Result};
+use crate::webc::send_streaming_request;
+use crate::{Error, ModelIden, ResponseHeadObserver, Result};
 use reqwest::RequestBuilder;
 
 /// The hostname prefix for the Bedrock runtime endpoint. Regions are interpolated between this
@@ -69,9 +70,10 @@ fn urlencode_path_segment(s: &str) -> String {
 /// error path.
 pub(super) fn async_stream_bytes(
 	reqwest_builder: RequestBuilder,
+	response_observer: Option<ResponseHeadObserver>,
 ) -> impl futures::Stream<Item = std::result::Result<bytes::Bytes, crate::error::BoxError>> + Send {
 	use futures::StreamExt;
-	async_stream_once(reqwest_builder).flat_map(|result| match result {
+	async_stream_once(reqwest_builder, response_observer).flat_map(|result| match result {
 		Ok(stream) => stream.boxed(),
 		Err(err) => futures::stream::once(async move { Err(err) }).boxed(),
 	})
@@ -79,6 +81,7 @@ pub(super) fn async_stream_bytes(
 
 fn async_stream_once(
 	reqwest_builder: RequestBuilder,
+	response_observer: Option<ResponseHeadObserver>,
 ) -> impl futures::Stream<
 	Item = std::result::Result<
 		futures::stream::BoxStream<'static, std::result::Result<bytes::Bytes, crate::error::BoxError>>,
@@ -87,8 +90,7 @@ fn async_stream_once(
 > + Send {
 	use futures::StreamExt;
 	futures::stream::once(async move {
-		let resp = reqwest_builder
-			.send()
+		let resp = send_streaming_request(reqwest_builder, response_observer)
 			.await
 			.map_err(|e| Box::new(e) as crate::error::BoxError)?;
 		let status = resp.status();

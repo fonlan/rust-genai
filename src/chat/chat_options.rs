@@ -9,7 +9,7 @@ use crate::Headers;
 use crate::chat::CacheControl;
 use crate::chat::chat_req_response_format::ChatResponseFormat;
 use crate::chat::chat_req_tool_choice::ToolChoice;
-use crate::{Error, Result};
+use crate::{Error, ResponseHeadObserver, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::ops::Deref;
@@ -484,6 +484,7 @@ impl std::str::FromStr for ServiceTier {
 pub(crate) struct ChatOptionsSet<'a, 'b> {
 	client: Option<&'a ChatOptions>,
 	chat: Option<&'b ChatOptions>,
+	response_head_observer: Option<ResponseHeadObserver>,
 }
 
 impl<'a, 'b> ChatOptionsSet<'a, 'b> {
@@ -495,9 +496,17 @@ impl<'a, 'b> ChatOptionsSet<'a, 'b> {
 		self.chat = options;
 		self
 	}
+	pub fn with_response_head_observer(mut self, observer: Option<ResponseHeadObserver>) -> Self {
+		self.response_head_observer = observer;
+		self
+	}
 }
 
 impl ChatOptionsSet<'_, '_> {
+	pub fn response_head_observer(&self) -> Option<ResponseHeadObserver> {
+		self.response_head_observer.clone()
+	}
+
 	pub fn temperature(&self) -> Option<f64> {
 		self.chat
 			.and_then(|chat| chat.temperature)

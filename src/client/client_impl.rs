@@ -3,7 +3,7 @@ use crate::chat::{ChatOptions, ChatOptionsSet, ChatRequest, ChatResponse, ChatSt
 use crate::client::ModelSpec;
 use crate::embed::{EmbedOptions, EmbedOptionsSet, EmbedRequest, EmbedResponse};
 use crate::resolver::{AuthData, ProviderConfig};
-use crate::{Client, Error, ModelIden, PreparedRequestObserver, Result, ServiceTarget};
+use crate::{Client, Error, ModelIden, PreparedRequestObserver, ResponseHeadObserver, Result, ServiceTarget};
 
 /// High-level client APIs.
 impl Client {
@@ -174,11 +174,26 @@ impl Client {
 		model: impl Into<ModelSpec>,
 		chat_req: ChatRequest,
 		options: Option<&ChatOptions>,
-		observer: Option<PreparedRequestObserver>,
+		request_observer: Option<PreparedRequestObserver>,
+	) -> Result<ChatStreamResponse> {
+		self.exec_chat_stream_observed_with_response(model, chat_req, options, request_observer, None)
+			.await
+	}
+
+	/// Streams a chat response and optionally observes both the final reqwest
+	/// request before execution and the HTTP response head before body decoding.
+	pub async fn exec_chat_stream_observed_with_response(
+		&self,
+		model: impl Into<ModelSpec>,
+		chat_req: ChatRequest,
+		options: Option<&ChatOptions>,
+		request_observer: Option<PreparedRequestObserver>,
+		response_observer: Option<ResponseHeadObserver>,
 	) -> Result<ChatStreamResponse> {
 		let options_set = ChatOptionsSet::default()
 			.with_chat_options(options)
-			.with_client_options(self.config().chat_options());
+			.with_client_options(self.config().chat_options())
+			.with_response_head_observer(response_observer);
 
 		let target = self.config().resolve_model_spec(model.into()).await?;
 		let model = target.model.clone();
@@ -214,7 +229,7 @@ impl Client {
 				webc_error,
 			})?;
 
-		let reqwest_builder = if let Some(observer) = observer {
+		let reqwest_builder = if let Some(observer) = request_observer {
 			let request = reqwest_builder.build().map_err(|source| Error::WebModelCall {
 				model_iden: model.clone(),
 				webc_error: crate::webc::Error::Reqwest(source),

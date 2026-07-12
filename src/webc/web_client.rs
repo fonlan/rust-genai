@@ -1,4 +1,5 @@
 use crate::Headers;
+use crate::ResponseHeadObserver;
 use crate::webc::{Error, Result};
 use reqwest::header::HeaderMap;
 use reqwest::{Method, RequestBuilder, StatusCode};
@@ -79,6 +80,17 @@ impl WebClient {
 
 		Ok(reqwest_builder)
 	}
+}
+
+pub(crate) async fn send_streaming_request(
+	reqwest_builder: RequestBuilder,
+	response_observer: Option<ResponseHeadObserver>,
+) -> reqwest::Result<reqwest::Response> {
+	let response = reqwest_builder.send().await?;
+	if let Some(observer) = response_observer {
+		observer(&response);
+	}
+	Ok(response)
 }
 // endregion: --- Web Method Implementation
 
