@@ -257,7 +257,7 @@ impl OpenAIAdapter {
 	/// Takes the genai ChatMessages and builds the OpenAIChatRequestParts
 	/// - `genai::ChatRequest.system`, if present, is added as the first message with role 'system'.
 	/// - All messages get added with the corresponding roles (tools are not supported for now)
-	fn into_openai_request_parts(_model_iden: &ModelIden, chat_req: ChatRequest) -> Result<OpenAIRequestParts> {
+	fn into_openai_request_parts(model_iden: &ModelIden, chat_req: ChatRequest) -> Result<OpenAIRequestParts> {
 		let mut messages: Vec<Value> = Vec::new();
 
 		// -- Process the system
@@ -269,10 +269,18 @@ impl OpenAIAdapter {
 		for msg in chat_req.messages {
 			// Note: Will handle more types later
 			match msg.role {
-				// For now, system and tool messages go to the system
-				ChatRole::System => {
+				// OpenAI Chat Completions supports developer natively. Other adapters that
+				// reuse this serializer fall back to the broadly compatible system role.
+				role @ (ChatRole::System | ChatRole::Developer) => {
 					if let Some(content) = msg.content.into_joined_texts() {
-						messages.push(json!({"role": "system", "content": content}))
+						let role = if matches!(role, ChatRole::Developer)
+							&& matches!(model_iden.adapter_kind, AdapterKind::OpenAI)
+						{
+							"developer"
+						} else {
+							"system"
+						};
+						messages.push(json!({"role": role, "content": content}))
 					}
 					// TODO: Probably need to warn if it is a ToolCalls type of content
 				}
@@ -602,6 +610,46 @@ mod tests {
 		assert_eq!(
 			assistant_json["reasoning_content"], "I should look up the weather.",
 			"reasoning_content should be present in serialized assistant message"
+		);
+	}
+
+	#[test]
+	fn test_openai_chat_serializes_developer_role_in_message_order() {
+		let chat_req = ChatRequest::default()
+			.with_system("root system")
+			.append_message(ChatMessage::system("inline system"))
+			.append_message(ChatMessage::developer("developer guidance"))
+			.append_message(ChatMessage::user("hello"));
+
+		let parts = OpenAIAdapter::into_openai_request_parts(&test_model(), chat_req).expect("should serialize");
+
+		assert_eq!(
+			parts.messages,
+			vec![
+				json!({"role": "system", "content": "root system"}),
+				json!({"role": "system", "content": "inline system"}),
+				json!({"role": "developer", "content": "developer guidance"}),
+				json!({"role": "user", "content": "hello"}),
+			]
+		);
+	}
+
+	#[test]
+	fn test_openai_compatible_adapter_falls_back_developer_to_system() {
+		let model = ModelIden::new(AdapterKind::DeepSeek, "deepseek-chat");
+		let chat_req = ChatRequest::new(vec![
+			ChatMessage::developer("developer guidance"),
+			ChatMessage::user("hello"),
+		]);
+
+		let parts = OpenAIAdapter::into_openai_request_parts(&model, chat_req).expect("should serialize");
+
+		assert_eq!(
+			parts.messages,
+			vec![
+				json!({"role": "system", "content": "developer guidance"}),
+				json!({"role": "user", "content": "hello"}),
+			]
 		);
 	}
 

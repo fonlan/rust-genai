@@ -70,8 +70,15 @@ impl OllamaAdapter {
 
 		// -- Messages
 		for msg in chat_req.messages {
+			let role = match msg.role {
+				crate::chat::ChatRole::Developer => "system",
+				crate::chat::ChatRole::System => "system",
+				crate::chat::ChatRole::User => "user",
+				crate::chat::ChatRole::Assistant => "assistant",
+				crate::chat::ChatRole::Tool => "tool",
+			};
 			let mut ollama_msg = json!({
-				"role": msg.role.to_string().to_lowercase(),
+				"role": role,
 			});
 
 			let mut content = String::new();

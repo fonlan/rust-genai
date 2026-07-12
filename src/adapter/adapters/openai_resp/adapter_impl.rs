@@ -396,10 +396,14 @@ impl OpenAIRespAdapter {
 		for msg in chat_req.messages {
 			// Note: Will handle more types later
 			match msg.role {
-				// For now, system and tool messages go to the system
-				ChatRole::System => {
+				role @ (ChatRole::System | ChatRole::Developer) => {
 					if let Some(content) = msg.content.into_joined_texts() {
-						input_items.push(json!({"role": "system", "content": content}))
+						let role = if matches!(role, ChatRole::Developer) {
+							"developer"
+						} else {
+							"system"
+						};
+						input_items.push(json!({"role": role, "content": content}))
 					}
 					// TODO: Probably need to warn if it is a ToolCalls type of content
 				}
@@ -714,6 +718,38 @@ mod tests {
 			json!({
 				"type": "function",
 				"name": "get_weather"
+			})
+		);
+	}
+
+	#[test]
+	fn test_developer_role_stays_in_input_while_system_uses_instructions() {
+		let target = ServiceTarget {
+			model: ModelIden::new(AdapterKind::OpenAIResp, "gpt-5-mini"),
+			auth: AuthData::from_single("test-key"),
+			endpoint: OpenAIRespAdapter::default_endpoint(),
+		};
+		let chat_req = ChatRequest::new(vec![
+			ChatMessage::developer("developer guidance"),
+			ChatMessage::user("hello"),
+		])
+		.with_system("root system");
+
+		let web_req =
+			OpenAIRespAdapter::to_web_request_data(target, ServiceType::Chat, chat_req, ChatOptionsSet::default())
+				.expect("to_web_request_data should succeed");
+
+		assert_eq!(
+			web_req.payload,
+			json!({
+				"store": false,
+				"model": "gpt-5-mini",
+				"input": [
+					{"role": "developer", "content": "developer guidance"},
+					{"role": "user", "content": "hello"}
+				],
+				"stream": false,
+				"instructions": "root system"
 			})
 		);
 	}

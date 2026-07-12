@@ -564,7 +564,8 @@ impl GeminiAdapter {
 
 	/// Takes the genai ChatMessages and builds the System string and JSON Messages for Gemini.
 	/// - Role mapping `ChatRole:User -> role: "user"`, `ChatRole::Assistant -> role: "model"`
-	/// - `ChatRole::System` is concatenated (with an empty line) into a single `system` for the system instruction.
+	/// - `ChatRole::System` and `ChatRole::Developer` are concatenated (with an empty line) into a single
+	///   `system` for the system instruction.
 	///   - This adapter uses version v1beta, which supports `systemInstruction`
 	/// - The eventual `chat_req.system` is pushed first into the "systemInstruction"
 	pub(in crate::adapter) fn into_gemini_request_parts(
@@ -581,8 +582,8 @@ impl GeminiAdapter {
 		// -- Build
 		for msg in chat_req.messages {
 			match msg.role {
-				// For now, system goes as "user" (later, we might have adapter_config.system_to_user_impl)
-				ChatRole::System => {
+				// Gemini has no developer role, so use its systemInstruction mechanism.
+				ChatRole::System | ChatRole::Developer => {
 					if let Some(content) = msg.content.into_joined_texts() {
 						systems.push(content);
 					}
@@ -949,6 +950,24 @@ fn infer_gemini_synthetic_call_fn_name(call_id: &str) -> Option<String> {
 mod tests {
 	use super::*;
 	use crate::chat::{ChatMessage, ChatOptions};
+
+	#[test]
+	fn developer_role_falls_back_to_gemini_system_instruction() {
+		let model_iden = ModelIden::new(AdapterKind::Gemini, "gemini-2.5-flash");
+		let chat_req = ChatRequest::new(vec![
+			ChatMessage::developer("developer guidance"),
+			ChatMessage::user("hello"),
+		])
+		.with_system("root system");
+
+		let parts = GeminiAdapter::into_gemini_request_parts(&model_iden, chat_req).unwrap();
+
+		assert_eq!(parts.system.as_deref(), Some("root system\ndeveloper guidance"));
+		assert_eq!(
+			parts.contents,
+			vec![json!({"role": "user", "parts": [{"text": "hello"}]})]
+		);
+	}
 
 	#[test]
 	fn merge_consecutive_tool_responses() {

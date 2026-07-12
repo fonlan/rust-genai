@@ -145,8 +145,8 @@ impl AnthropicAdapter {
 			}
 
 			match msg.role {
-				// Collect only text for system; other content parts are ignored by Anthropic here.
-				ChatRole::System => {
+				// Collect only text for system-compatible roles; other content parts are ignored by Anthropic here.
+				ChatRole::System | ChatRole::Developer => {
 					if let Some(system_text) = msg.content.joined_texts() {
 						systems.push((system_text, cache_control));
 					}
@@ -913,12 +913,26 @@ mod tests {
 	use super::*;
 	use crate::ServiceTarget;
 	use crate::adapter::{Adapter, ServiceType};
-	use crate::chat::{ChatOptions, ChatRequest, JsonSpec, Tool, ToolChoice};
+	use crate::chat::{ChatMessage, ChatOptions, ChatRequest, JsonSpec, Tool, ToolChoice};
 	use crate::resolver::AuthData;
 
 	/// Regression guard: when both `reasoning_effort` and `JsonSpec` response format are set
 	/// on a model that uses the `output_config` effort API (e.g. `claude-sonnet-4-6`), both
 	/// `effort` and `format` must appear inside the same `output_config` JSON object.
+	#[test]
+	fn test_developer_role_falls_back_to_anthropic_system() {
+		let chat_req = ChatRequest::new(vec![
+			ChatMessage::developer("developer guidance"),
+			ChatMessage::user("hello"),
+		])
+		.with_system("root system");
+
+		let parts = AnthropicAdapter::into_anthropic_request_parts(chat_req).expect("should serialize");
+
+		assert_eq!(parts.system, Some(json!("root system\n\ndeveloper guidance")));
+		assert_eq!(parts.messages, vec![json!({"role": "user", "content": "hello"})]);
+	}
+
 	#[test]
 	fn test_output_config_merges_effort_and_format() {
 		let chat_options = ChatOptions {

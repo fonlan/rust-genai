@@ -41,6 +41,15 @@ impl ChatMessage {
 		}
 	}
 
+	/// Constructs a developer message.
+	pub fn developer(content: impl Into<MessageContent>) -> Self {
+		Self {
+			role: ChatRole::Developer,
+			content: content.into(),
+			options: None,
+		}
+	}
+
 	/// Constructs an assistant message.
 	pub fn assistant(content: impl Into<MessageContent>) -> Self {
 		Self {
@@ -182,6 +191,7 @@ impl From<CacheControl> for MessageOptions {
 #[allow(missing_docs)]
 pub enum ChatRole {
 	System,
+	Developer,
 	User,
 	Assistant,
 	Tool,
@@ -222,3 +232,26 @@ impl From<Vec<ToolResponse>> for ChatMessage {
 }
 
 // endregion: --- Froms
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use serde_json::json;
+
+	#[test]
+	fn developer_role_constructor_serde_and_display() {
+		let message = ChatMessage::developer("Follow the coding conventions.");
+
+		assert_eq!(message.role, ChatRole::Developer);
+		assert_eq!(
+			message.content.joined_texts().as_deref(),
+			Some("Follow the coding conventions.")
+		);
+		assert_eq!(ChatRole::Developer.to_string(), "Developer");
+		assert_eq!(serde_json::to_value(&ChatRole::Developer).unwrap(), json!("Developer"));
+		assert_eq!(
+			serde_json::from_value::<ChatRole>(json!("Developer")).unwrap(),
+			ChatRole::Developer
+		);
+	}
+}

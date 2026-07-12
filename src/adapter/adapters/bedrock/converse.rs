@@ -273,7 +273,7 @@ fn into_converse_request_parts(chat_req: ChatRequest) -> Result<ConverseRequestP
 
 	for msg in chat_req.messages {
 		match msg.role {
-			ChatRole::System => {
+			ChatRole::System | ChatRole::Developer => {
 				if let Some(text) = msg.content.joined_texts() {
 					systems.push(text);
 				}
