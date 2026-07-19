@@ -5,10 +5,12 @@
 // region:    --- Modules
 
 mod adapter_impl;
+mod decoder;
 mod resp_types;
 mod streamer;
 
 pub use adapter_impl::*;
+pub use decoder::*;
 pub use streamer::*;
 
 // endregion: --- Modules

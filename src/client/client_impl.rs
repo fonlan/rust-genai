@@ -3,7 +3,10 @@ use crate::chat::{ChatOptions, ChatOptionsSet, ChatRequest, ChatResponse, ChatSt
 use crate::client::ModelSpec;
 use crate::embed::{EmbedOptions, EmbedOptionsSet, EmbedRequest, EmbedResponse};
 use crate::resolver::{AuthData, ProviderConfig};
-use crate::{Client, Error, ModelIden, PreparedRequestObserver, ResponseHeadObserver, Result, ServiceTarget};
+use crate::{
+	Client, Error, ModelIden, PreparedChatStreamRequest, PreparedRequestObserver, ResponseHeadObserver, Result,
+	ServiceTarget,
+};
 
 /// High-level client APIs.
 impl Client {
@@ -245,6 +248,57 @@ impl Client {
 		Ok(res)
 	}
 
+	/// Prepares a streaming chat request without executing it.
+	///
+	/// Applies the same model mapping, adapter request construction, extra headers,
+	/// and auth request overrides as [`Client::exec_chat_stream`], then returns the
+	/// finalized HTTP URL, headers, and JSON payload.
+	///
+	/// Host applications can:
+	/// - send the payload over HTTP/SSE via the existing stream APIs, or
+	/// - convert the payload with [`crate::adapter::openai_resp_websocket_create_payload`]
+	///   and open a WebSocket to the same path with `http`/`https` rewritten to `ws`/`wss`.
+	pub async fn prepare_chat_stream_request(
+		&self,
+		model: impl Into<ModelSpec>,
+		chat_req: ChatRequest,
+		options: Option<&ChatOptions>,
+	) -> Result<PreparedChatStreamRequest> {
+		let options_set = ChatOptionsSet::default()
+			.with_chat_options(options)
+			.with_client_options(self.config().chat_options());
+
+		let target = self.config().resolve_model_spec(model.into()).await?;
+		let model = target.model.clone();
+		let auth_data = target.auth.clone();
+
+		let WebRequestData {
+			mut url,
+			mut headers,
+			payload,
+		} = AdapterDispatcher::to_web_request_data(target, ServiceType::ChatStream, chat_req, options_set)?;
+
+		if let Some(extra_headers) = options.and_then(|o| o.extra_headers.as_ref()) {
+			headers.merge_with(extra_headers);
+		}
+
+		if let AuthData::RequestOverride {
+			url: override_url,
+			headers: override_headers,
+		} = auth_data
+		{
+			url = override_url;
+			headers = override_headers;
+		};
+
+		Ok(PreparedChatStreamRequest {
+			model_iden: model,
+			url,
+			headers,
+			payload,
+		})
+	}
+
 	/// Creates embeddings for a single input string.
 	///
 	/// Accepts any type that implements `Into<ModelSpec>` for the model parameter.
@@ -305,5 +359,67 @@ impl Client {
 		let res = AdapterDispatcher::to_embed_response(model, web_res, options_set)?;
 
 		Ok(res)
+	}
+}
+
+#[cfg(test)]
+mod prepare_chat_stream_tests {
+	use super::*;
+	use crate::Client;
+	use crate::adapter::{AdapterKind, openai_resp_websocket_create_payload};
+	use crate::chat::{ChatMessage, ChatOptions, ChatRequest};
+	use crate::resolver::{AuthData, Endpoint};
+
+	#[tokio::test]
+	async fn prepare_chat_stream_request_http_and_websocket_payloads_are_equivalent() {
+		let client = Client::builder()
+			.with_adapter_kind(AdapterKind::OpenAIResp)
+			.with_service_target_resolver_fn(|mut target: crate::ServiceTarget| {
+				target.endpoint = Endpoint::from_owned("https://gateway.example/v1/".to_string());
+				target.auth = AuthData::from_single("test-key");
+				Ok(target)
+			})
+			.build();
+
+		let chat_req = ChatRequest::new(vec![ChatMessage::user("hello")]).with_system("sys");
+		let options = ChatOptions::default()
+			.with_capture_usage(true)
+			.with_capture_content(true)
+			.with_temperature(0.0);
+
+		let prepared = client
+			.prepare_chat_stream_request(
+				ModelIden::new(AdapterKind::OpenAIResp, "gpt-4.1-mini"),
+				chat_req,
+				Some(&options),
+			)
+			.await
+			.expect("prepare");
+
+		assert_eq!(prepared.url, "https://gateway.example/v1/responses");
+		assert_eq!(prepared.payload["stream"], true);
+		assert_eq!(prepared.payload["model"], "gpt-4.1-mini");
+		assert_eq!(prepared.payload["instructions"], "sys");
+		assert!(prepared.payload.get("type").is_none());
+
+		let ws_payload = openai_resp_websocket_create_payload(prepared.payload.clone());
+		assert_eq!(ws_payload["type"], "response.create");
+		assert!(ws_payload.get("stream").is_none());
+		assert!(ws_payload.get("background").is_none());
+		// Remaining fields match the HTTP Responses body except stream/background and the added type.
+		let mut http_without_stream = prepared.payload.as_object().cloned().unwrap();
+		http_without_stream.remove("stream");
+		http_without_stream.remove("background");
+		let mut ws_without_type = ws_payload.as_object().cloned().unwrap();
+		ws_without_type.remove("type");
+		assert_eq!(http_without_stream, ws_without_type);
+
+		// Sanity: Authorization header is present for the host transport to forward.
+		let auth = prepared
+			.headers
+			.iter()
+			.find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+			.map(|(_, v)| v.as_str());
+		assert_eq!(auth, Some("Bearer test-key"));
 	}
 }

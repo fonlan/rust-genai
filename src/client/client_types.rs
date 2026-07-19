@@ -59,3 +59,19 @@ pub(super) struct ClientInner {
 }
 
 // endregion: --- ClientInner
+
+/// Finalized streaming HTTP request after adapter mapping and auth overrides.
+///
+/// This is the same request that would be observed by [`crate::PreparedRequestObserver`]
+/// immediately before a single `exec_chat_stream` send.
+#[derive(Debug, Clone)]
+pub struct PreparedChatStreamRequest {
+	/// Resolved model identity after mapping.
+	pub model_iden: crate::ModelIden,
+	/// Fully adapted provider URL (HTTP scheme).
+	pub url: String,
+	/// Fully adapted headers (including Authorization).
+	pub headers: crate::Headers,
+	/// Provider JSON body. For OpenAI Responses this includes `stream: true`.
+	pub payload: serde_json::Value,
+}

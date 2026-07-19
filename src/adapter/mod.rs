@@ -22,6 +22,8 @@ pub(crate) use adapter_types::*;
 pub(crate) use dispatcher::*;
 
 pub use adapter_kind::*;
+// Public OpenAI Responses helpers for host apps that drive WebSocket transport themselves.
+pub use adapters::openai_resp::{OpenAIRespEventDecoder, openai_resp_websocket_create_payload};
 
 // -- Crate modules
 pub(crate) mod inter_stream;
