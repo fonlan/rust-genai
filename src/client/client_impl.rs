@@ -1,11 +1,13 @@
 use crate::adapter::{AdapterDispatcher, AdapterKind, ServiceType, WebRequestData};
-use crate::chat::{ChatOptions, ChatOptionsSet, ChatRequest, ChatResponse, ChatStreamResponse};
+use crate::chat::{
+	ChatOptions, ChatOptionsSet, ChatRequest, ChatResponse, ChatStreamResponse, ChatStreamResponseWithDiagnostics,
+};
 use crate::client::ModelSpec;
 use crate::embed::{EmbedOptions, EmbedOptionsSet, EmbedRequest, EmbedResponse};
 use crate::resolver::{AuthData, ProviderConfig};
 use crate::{
-	Client, Error, ModelIden, PreparedChatStreamRequest, PreparedRequestObserver, ResponseHeadObserver, Result,
-	ServiceTarget,
+	Client, Error, ModelIden, OpenAIRespStreamDiagnostics, PreparedChatStreamRequest, PreparedRequestObserver,
+	ResponseHeadObserver, Result, ServiceTarget,
 };
 
 /// High-level client APIs.
@@ -193,10 +195,60 @@ impl Client {
 		request_observer: Option<PreparedRequestObserver>,
 		response_observer: Option<ResponseHeadObserver>,
 	) -> Result<ChatStreamResponse> {
+		self.exec_chat_stream_observed_with_response_inner(
+			model,
+			chat_req,
+			options,
+			request_observer,
+			response_observer,
+			None,
+		)
+		.await
+	}
+
+	/// Streams a chat response with the ordinary HTTP observers and a read-only
+	/// OpenAI Responses stream-diagnostics handle.
+	///
+	/// Existing stream entry points remain unchanged. Host applications that need
+	/// bounded failure-frame diagnostics can use this entry point without reading
+	/// the response body a second time.
+	pub async fn exec_chat_stream_observed_with_response_and_diagnostics(
+		&self,
+		model: impl Into<ModelSpec>,
+		chat_req: ChatRequest,
+		options: Option<&ChatOptions>,
+		request_observer: Option<PreparedRequestObserver>,
+		response_observer: Option<ResponseHeadObserver>,
+	) -> Result<ChatStreamResponseWithDiagnostics> {
+		let diagnostics = OpenAIRespStreamDiagnostics::default();
+		let response = self
+			.exec_chat_stream_observed_with_response_inner(
+				model,
+				chat_req,
+				options,
+				request_observer,
+				response_observer,
+				Some(diagnostics.clone()),
+			)
+			.await?;
+
+		Ok(ChatStreamResponseWithDiagnostics { response, diagnostics })
+	}
+
+	async fn exec_chat_stream_observed_with_response_inner(
+		&self,
+		model: impl Into<ModelSpec>,
+		chat_req: ChatRequest,
+		options: Option<&ChatOptions>,
+		request_observer: Option<PreparedRequestObserver>,
+		response_observer: Option<ResponseHeadObserver>,
+		stream_diagnostics: Option<OpenAIRespStreamDiagnostics>,
+	) -> Result<ChatStreamResponse> {
 		let options_set = ChatOptionsSet::default()
 			.with_chat_options(options)
 			.with_client_options(self.config().chat_options())
-			.with_response_head_observer(response_observer);
+			.with_response_head_observer(response_observer)
+			.with_openai_resp_stream_diagnostics(stream_diagnostics);
 
 		let target = self.config().resolve_model_spec(model.into()).await?;
 		let model = target.model.clone();

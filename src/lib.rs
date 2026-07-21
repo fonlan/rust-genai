@@ -8,11 +8,17 @@ mod support;
 mod client;
 mod common;
 mod error;
+mod stream_diagnostic;
 
 // -- Flatten
 pub use client::*;
 pub use common::*;
 pub use error::{BoxError, Error, Result};
+pub use stream_diagnostic::{
+	OPENAI_RESP_STREAM_DIAGNOSTIC_PAYLOAD_LIMIT_BYTES, OpenAIRespProviderErrorDiagnostic, OpenAIRespStreamDiagnostic,
+	OpenAIRespStreamDiagnosticKind, OpenAIRespStreamDiagnosticPayload, OpenAIRespStreamDiagnostics,
+	OpenAIRespStreamTransport,
+};
 
 // -- Public Modules
 pub mod adapter;

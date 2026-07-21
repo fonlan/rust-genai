@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ModelIden;
 use crate::chat::{ChatStream, MessageContent, ToolCall, Usage};
+use crate::{ModelIden, OpenAIRespStreamDiagnostics};
 
 // region:    --- StopReason
 
@@ -202,6 +202,17 @@ pub struct ChatStreamResponse {
 
 	/// Model identifier (AdapterKind/ModelName) used for this request.
 	pub model_iden: ModelIden,
+}
+
+/// A streaming response paired with a read-only OpenAI Responses diagnostics handle.
+///
+/// The diagnostics handle is populated only by the OpenAI Responses decoder when a
+/// bounded failure snapshot is available. Other adapters leave it empty.
+pub struct ChatStreamResponseWithDiagnostics {
+	/// The ordinary streaming response. Existing stream APIs continue to return this type directly.
+	pub response: ChatStreamResponse,
+	/// Read-only access to the latest OpenAI Responses stream diagnostic for this request.
+	pub diagnostics: OpenAIRespStreamDiagnostics,
 }
 
 // endregion: --- ChatStreamResponse

@@ -2,7 +2,11 @@ use crate::adapter::adapters::support::{StreamerCapturedData, StreamerOptions};
 use crate::adapter::inter_stream::{InterStreamEnd, InterStreamEvent};
 use crate::adapter::openai_resp::resp_types::RespResponse;
 use crate::chat::{ChatOptionsSet, ChatStreamEvent, StopReason, StreamChunk, StreamEnd, ToolCall, ToolChunk};
-use crate::{Error, ModelIden, Result};
+use crate::stream_diagnostic::{diagnostic_payload_from_json, diagnostic_payload_from_utf8, raw_payload_metadata};
+use crate::{
+	Error, ModelIden, OpenAIRespProviderErrorDiagnostic, OpenAIRespStreamDiagnostic, OpenAIRespStreamDiagnosticKind,
+	OpenAIRespStreamDiagnostics, OpenAIRespStreamTransport, Result,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -18,6 +22,10 @@ pub struct OpenAIRespEventDecoder {
 	done: bool,
 	captured_data: StreamerCapturedData,
 	in_progress_tool_calls: BTreeMap<usize, ToolCall>,
+	transport: OpenAIRespStreamTransport,
+	diagnostics: OpenAIRespStreamDiagnostics,
+	last_accepted_event_type: Option<String>,
+	last_accepted_event_sequence: Option<u64>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -113,13 +121,46 @@ enum RespStreamEvent {
 	Unknown,
 }
 
+impl RespStreamEvent {
+	fn event_type(&self) -> &'static str {
+		match self {
+			Self::ResponseCreated { .. } => "response.created",
+			Self::OutputItemAdded { .. } => "response.output_item.added",
+			Self::OutputItemDone { .. } => "response.output_item.done",
+			Self::ContentPartAdded { .. } => "response.content_part.added",
+			Self::OutputTextDelta { .. } => "response.output_text.delta",
+			Self::ReasoningTextDelta { .. } => "response.reasoning_text.delta",
+			Self::ReasoningSummaryTextDelta { .. } => "response.reasoning_summary_text.delta",
+			Self::FunctionCallArgumentsDelta { .. } => "response.function_call_arguments.delta",
+			Self::ResponseCompleted { .. } => "response.completed",
+			Self::ResponseFailed { .. } => "response.failed",
+			Self::ResponseIncomplete { .. } => "response.incomplete",
+			Self::Error { .. } => "error",
+			Self::Unknown => "unknown",
+		}
+	}
+}
+
 impl OpenAIRespEventDecoder {
 	pub(crate) fn new(model_iden: ModelIden, options_set: ChatOptionsSet<'_, '_>) -> Self {
+		Self::new_with_transport(model_iden, options_set, OpenAIRespStreamTransport::HttpSse)
+	}
+
+	fn new_with_transport(
+		model_iden: ModelIden,
+		options_set: ChatOptionsSet<'_, '_>,
+		transport: OpenAIRespStreamTransport,
+	) -> Self {
+		let diagnostics = options_set.openai_resp_stream_diagnostics().unwrap_or_default();
 		Self {
 			done: false,
 			options: StreamerOptions::new(model_iden, options_set),
 			captured_data: Default::default(),
 			in_progress_tool_calls: BTreeMap::new(),
+			transport,
+			diagnostics,
+			last_accepted_event_type: None,
+			last_accepted_event_sequence: None,
 		}
 	}
 
@@ -129,7 +170,7 @@ impl OpenAIRespEventDecoder {
 	/// requests outside `exec_chat_stream` and still need the same Responses event mapping.
 	pub fn from_chat_options(model_iden: ModelIden, options: &crate::chat::ChatOptions) -> Self {
 		let options_set = ChatOptionsSet::default().with_chat_options(Some(options));
-		Self::new(model_iden, options_set)
+		Self::new_with_transport(model_iden, options_set, OpenAIRespStreamTransport::WebSocket)
 	}
 
 	pub fn is_done(&self) -> bool {
@@ -138,6 +179,24 @@ impl OpenAIRespEventDecoder {
 
 	pub fn model_iden(&self) -> &ModelIden {
 		&self.options.model_iden
+	}
+
+	/// Returns a read-only handle for the latest bounded stream failure diagnostic.
+	pub fn diagnostics(&self) -> OpenAIRespStreamDiagnostics {
+		self.diagnostics.clone()
+	}
+
+	/// Records a transport error observed by a host-managed transport such as WebSocket.
+	///
+	/// This avoids duplicating Responses payload parsing outside the shared decoder.
+	pub fn record_transport_error(&mut self, cause: impl Into<String>) {
+		self.record_diagnostic(
+			OpenAIRespStreamDiagnosticKind::TransportError,
+			None,
+			OpenAIRespProviderErrorDiagnostic::default(),
+			None,
+			Some(cause.into()),
+		);
 	}
 
 	/// Decode one Responses JSON event object (SSE `data:` line or WebSocket text frame).
@@ -151,16 +210,30 @@ impl OpenAIRespEventDecoder {
 		let stream_event: RespStreamEvent = match serde_json::from_str(data) {
 			Ok(stream_event) => stream_event,
 			Err(serde_error) => {
-				// If we are in debug, we might want to know about this
-				tracing::warn!(
-					"OpenAIRespEventDecoder - fail to parse event (skipping). Cause: {serde_error}. Data: {}",
-					data
+				let event_type = serde_json::from_str::<Value>(data)
+					.ok()
+					.and_then(|value| value.get("type").and_then(Value::as_str).map(ToOwned::to_owned));
+				self.record_diagnostic(
+					OpenAIRespStreamDiagnosticKind::InvalidJson,
+					event_type,
+					OpenAIRespProviderErrorDiagnostic {
+						message: Some(serde_error.to_string()),
+						..Default::default()
+					},
+					Some(data.as_bytes()),
+					None,
 				);
 				return Ok(None);
 			}
 		};
 
-		self.decode_event(stream_event)
+		let event_type = stream_event.event_type().to_string();
+		let decoded = self.decode_event(stream_event, data, &event_type);
+		if decoded.is_ok() {
+			self.last_accepted_event_sequence = Some(self.last_accepted_event_sequence.unwrap_or(0) + 1);
+			self.last_accepted_event_type = Some(event_type);
+		}
+		decoded
 	}
 
 	/// Decode one Responses JSON event and map it to the public [`ChatStreamEvent`] surface.
@@ -173,6 +246,13 @@ impl OpenAIRespEventDecoder {
 		if self.done {
 			return None;
 		}
+		self.record_diagnostic(
+			OpenAIRespStreamDiagnosticKind::UnexpectedEof,
+			None,
+			OpenAIRespProviderErrorDiagnostic::default(),
+			None,
+			Some("transport ended before an OpenAI Responses terminal event".to_string()),
+		);
 		self.done = true;
 		let inter_stream_end = InterStreamEnd {
 			captured_usage: self.captured_data.usage.take(),
@@ -191,7 +271,12 @@ impl OpenAIRespEventDecoder {
 		self.finish_on_eof().map(inter_stream_event_to_chat)
 	}
 
-	fn decode_event(&mut self, stream_event: RespStreamEvent) -> Result<Option<InterStreamEvent>> {
+	fn decode_event(
+		&mut self,
+		stream_event: RespStreamEvent,
+		raw_payload: &str,
+		event_type: &str,
+	) -> Result<Option<InterStreamEvent>> {
 		match stream_event {
 			RespStreamEvent::ResponseCreated { .. } => Ok(None),
 
@@ -359,6 +444,13 @@ impl OpenAIRespEventDecoder {
 
 			RespStreamEvent::ResponseFailed { response } => {
 				self.done = true;
+				self.record_diagnostic(
+					OpenAIRespStreamDiagnosticKind::ResponseFailed,
+					Some(event_type.to_string()),
+					provider_error_diagnostic(response.error.as_ref()),
+					Some(raw_payload.as_bytes()),
+					None,
+				);
 				let error_msg = response
 					.error
 					.as_ref()
@@ -392,6 +484,13 @@ impl OpenAIRespEventDecoder {
 
 			RespStreamEvent::Error { error } => {
 				self.done = true;
+				self.record_diagnostic(
+					OpenAIRespStreamDiagnosticKind::ProviderErrorEvent,
+					Some(event_type.to_string()),
+					provider_error_diagnostic(Some(&error)),
+					Some(raw_payload.as_bytes()),
+					None,
+				);
 				let error_msg = error
 					.x_get_str("message")
 					.ok()
@@ -405,6 +504,65 @@ impl OpenAIRespEventDecoder {
 
 			RespStreamEvent::Unknown => Ok(None),
 		}
+	}
+
+	fn record_diagnostic(
+		&self,
+		kind: OpenAIRespStreamDiagnosticKind,
+		event_type: Option<String>,
+		provider_error: OpenAIRespProviderErrorDiagnostic,
+		raw_payload: Option<&[u8]>,
+		transport_error: Option<String>,
+	) {
+		let raw_payload = raw_payload.unwrap_or_default();
+		let (raw_payload_bytes, raw_payload_sha256) = raw_payload_metadata(raw_payload);
+		let (payload, payload_truncated) = if raw_payload.is_empty() {
+			(None, false)
+		} else if let Ok(value) = serde_json::from_slice::<Value>(raw_payload) {
+			let (payload, truncated) = diagnostic_payload_from_json(&value);
+			(Some(payload), truncated)
+		} else if let Ok(text) = std::str::from_utf8(raw_payload) {
+			let (payload, truncated) = diagnostic_payload_from_utf8(text);
+			(Some(payload), truncated)
+		} else {
+			(None, raw_payload.len() > 0)
+		};
+
+		self.diagnostics.record(OpenAIRespStreamDiagnostic {
+			kind,
+			transport: self.transport,
+			event_type,
+			previous_event_type: self.last_accepted_event_type.clone(),
+			previous_event_sequence: self.last_accepted_event_sequence,
+			provider_error,
+			raw_payload_bytes,
+			raw_payload_sha256,
+			payload_truncated,
+			payload,
+			transport_error,
+		});
+	}
+}
+
+fn provider_error_diagnostic(error: Option<&Value>) -> OpenAIRespProviderErrorDiagnostic {
+	let Some(error) = error else {
+		return OpenAIRespProviderErrorDiagnostic::default();
+	};
+
+	let field = |name: &str| {
+		error.get(name).and_then(|value| match value {
+			Value::String(value) => Some(value.clone()),
+			Value::Number(value) => Some(value.to_string()),
+			Value::Bool(value) => Some(value.to_string()),
+			_ => None,
+		})
+	};
+
+	OpenAIRespProviderErrorDiagnostic {
+		code: field("code"),
+		error_type: field("type"),
+		message: field("message").or_else(|| error.as_str().map(ToOwned::to_owned)),
+		param: field("param"),
 	}
 }
 
@@ -444,6 +602,7 @@ pub fn openai_resp_websocket_create_payload(http_payload: Value) -> Value {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::OpenAIRespStreamDiagnosticPayload;
 	use crate::adapter::AdapterKind;
 	use crate::chat::ChatOptions;
 	use serde_json::json;
@@ -506,5 +665,90 @@ mod tests {
 		let err = decoder.decode_json_to_chat_event(r#"{"type":"error","error":{"message":"nope"}}"#);
 		assert!(err.is_err());
 		assert!(decoder.is_done());
+	}
+
+	#[test]
+	fn decoder_captures_response_failed_with_provider_fields_and_previous_event() {
+		let mut decoder = decoder();
+		decoder
+			.decode_json_to_chat_event(r#"{"type":"response.created","response":{}}"#)
+			.expect("created event should be accepted");
+
+		let error = decoder.decode_json_to_chat_event(
+			r#"{"type":"response.failed","response":{"id":"resp_1","status":"failed","model":"gpt-4.1-mini","error":{"code":"rate_limit","type":"rate_limit_error","message":"retry later","param":"model"}}}"#,
+		);
+
+		assert!(error.is_err());
+		assert_eq!(
+			decoder.diagnostics().latest(),
+			Some(OpenAIRespStreamDiagnostic {
+				kind: OpenAIRespStreamDiagnosticKind::ResponseFailed,
+				transport: OpenAIRespStreamTransport::WebSocket,
+				event_type: Some("response.failed".to_string()),
+				previous_event_type: Some("response.created".to_string()),
+				previous_event_sequence: Some(1),
+				provider_error: OpenAIRespProviderErrorDiagnostic {
+					code: Some("rate_limit".to_string()),
+					error_type: Some("rate_limit_error".to_string()),
+					message: Some("retry later".to_string()),
+					param: Some("model".to_string()),
+				},
+				raw_payload_bytes: 190,
+				raw_payload_sha256: "ace5a5f7fc28f431fdc2bb026d43dc43bce670fc1a6b1995601aa49c20d9ad18".to_string(),
+				payload_truncated: false,
+				payload: Some(OpenAIRespStreamDiagnosticPayload::Json {
+					value: json!({
+						"response": {
+							"error": {
+								"code": "rate_limit",
+								"message": "retry later",
+								"param": "model",
+								"type": "rate_limit_error"
+							},
+							"id": "resp_1",
+							"model": "gpt-4.1-mini",
+							"status": "failed"
+						},
+						"type": "response.failed"
+					}),
+				}),
+				transport_error: None,
+			})
+		);
+	}
+
+	#[test]
+	fn decoder_captures_invalid_json_without_logging_the_payload() {
+		let mut decoder = decoder();
+		let payload = "{not-json";
+
+		let event = decoder
+			.decode_json_to_chat_event(payload)
+			.expect("invalid events retain the existing skip behavior");
+
+		assert!(event.is_none());
+		let diagnostic = decoder.diagnostics().latest().expect("diagnostic");
+		assert_eq!(diagnostic.kind, OpenAIRespStreamDiagnosticKind::InvalidJson);
+		assert_eq!(diagnostic.transport, OpenAIRespStreamTransport::WebSocket);
+		assert_eq!(diagnostic.raw_payload_bytes, payload.len());
+		assert!(matches!(
+			diagnostic.payload,
+			Some(OpenAIRespStreamDiagnosticPayload::Utf8Excerpt { value }) if value == payload
+		));
+	}
+
+	#[test]
+	fn decoder_records_unexpected_eof_after_a_non_terminal_event() {
+		let mut decoder = decoder();
+		decoder
+			.decode_json_to_chat_event(r#"{"type":"response.created","response":{}}"#)
+			.expect("created event should be accepted");
+
+		let end = decoder.finish_on_eof_to_chat_event();
+
+		assert!(matches!(end, Some(ChatStreamEvent::End(_))));
+		let diagnostic = decoder.diagnostics().latest().expect("diagnostic");
+		assert_eq!(diagnostic.kind, OpenAIRespStreamDiagnosticKind::UnexpectedEof);
+		assert_eq!(diagnostic.previous_event_type.as_deref(), Some("response.created"));
 	}
 }

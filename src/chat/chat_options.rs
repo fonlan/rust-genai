@@ -9,7 +9,7 @@ use crate::Headers;
 use crate::chat::CacheControl;
 use crate::chat::chat_req_response_format::ChatResponseFormat;
 use crate::chat::chat_req_tool_choice::ToolChoice;
-use crate::{Error, ResponseHeadObserver, Result};
+use crate::{Error, OpenAIRespStreamDiagnostics, ResponseHeadObserver, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::ops::Deref;
@@ -485,6 +485,7 @@ pub(crate) struct ChatOptionsSet<'a, 'b> {
 	client: Option<&'a ChatOptions>,
 	chat: Option<&'b ChatOptions>,
 	response_head_observer: Option<ResponseHeadObserver>,
+	openai_resp_stream_diagnostics: Option<OpenAIRespStreamDiagnostics>,
 }
 
 impl<'a, 'b> ChatOptionsSet<'a, 'b> {
@@ -500,11 +501,22 @@ impl<'a, 'b> ChatOptionsSet<'a, 'b> {
 		self.response_head_observer = observer;
 		self
 	}
+	pub(crate) fn with_openai_resp_stream_diagnostics(
+		mut self,
+		diagnostics: Option<OpenAIRespStreamDiagnostics>,
+	) -> Self {
+		self.openai_resp_stream_diagnostics = diagnostics;
+		self
+	}
 }
 
 impl ChatOptionsSet<'_, '_> {
 	pub fn response_head_observer(&self) -> Option<ResponseHeadObserver> {
 		self.response_head_observer.clone()
+	}
+
+	pub(crate) fn openai_resp_stream_diagnostics(&self) -> Option<OpenAIRespStreamDiagnostics> {
+		self.openai_resp_stream_diagnostics.clone()
 	}
 
 	pub fn temperature(&self) -> Option<f64> {

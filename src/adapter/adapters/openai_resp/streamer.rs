@@ -46,7 +46,7 @@ impl futures::Stream for OpenAIRespStreamer {
 					Err(err) => return Poll::Ready(Some(Err(err))),
 				},
 				Some(Err(err)) => {
-					tracing::error!("Error: {}", err);
+					self.decoder.record_transport_error(err.to_string());
 					return Poll::Ready(Some(Err(Error::WebStream {
 						model_iden: self.decoder.model_iden().clone(),
 						cause: err.to_string(),
