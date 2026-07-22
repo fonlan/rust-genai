@@ -605,13 +605,10 @@ impl OpenAIRespAdapter {
 			config,
 		} = tool;
 
-		let name = match name {
-			ToolName::WebSearch => "web_search".to_string(),
-			ToolName::Custom(name) => name,
-		};
-
-		let tool_value = match name.as_ref() {
-			"web_search" => {
+		// Builtin vs custom must be decided by ToolName variant, never by the final string.
+		// A Custom tool named "web_search" must remain a function tool.
+		let tool_value = match name {
+			ToolName::WebSearch => {
 				let mut tool_value = json!({"type": "web_search"});
 				match config {
 					Some(ToolConfig::WebSearch(_ws_config)) => {
@@ -627,7 +624,7 @@ impl OpenAIRespAdapter {
 				};
 				tool_value
 			}
-			name => {
+			ToolName::Custom(name) => {
 				let strict = strict.unwrap_or(false);
 				let mut parameters = schema;
 
@@ -759,6 +756,29 @@ mod tests {
 	/// This is required by OpenAI's Responses API - assistant content is model output,
 	/// so it must use "output_text". Using "input_text" causes:
 	/// "Invalid value: 'input_text'. Supported values are: 'output_text' and 'refusal'."
+	#[test]
+	fn test_custom_web_search_name_stays_function_tool() {
+		let custom = Tool::new("web_search")
+			.with_description("Foco function search")
+			.with_schema(json!({
+				"type": "object",
+				"properties": {"query": {"type": "string"}},
+				"required": ["query"]
+			}));
+		let value = OpenAIRespAdapter::tool_to_openai_tool(custom).expect("serialize custom");
+		assert_eq!(value.get("type").and_then(|v| v.as_str()), Some("function"));
+		assert_eq!(value.get("name").and_then(|v| v.as_str()), Some("web_search"));
+		assert!(value.get("parameters").is_some());
+		assert!(value.get("description").is_some());
+	}
+
+	#[test]
+	fn test_builtin_web_search_serializes_as_native_type() {
+		let builtin = Tool::new_web_search();
+		let value = OpenAIRespAdapter::tool_to_openai_tool(builtin).expect("serialize builtin");
+		assert_eq!(value, json!({"type": "web_search"}));
+	}
+
 	#[test]
 	fn test_assistant_message_uses_output_text_content_type() {
 		let model_iden = ModelIden::new(AdapterKind::OpenAIResp, "gpt-5-codex");

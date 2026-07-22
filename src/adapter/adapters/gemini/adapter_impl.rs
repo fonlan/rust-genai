@@ -811,37 +811,39 @@ impl GeminiAdapter {
 			..
 		} = tool;
 
-		// Built-in WebSearch for Gemini
-		let name_str = match &name {
-			ToolName::WebSearch => "googleSearch",
-			ToolName::Custom(name) => name.as_str(),
-		};
+		// Builtin WebSearch is only ToolName::WebSearch. Custom tools keep their string name
+		// even when it collides with a Gemini builtin identifier (e.g. "googleSearch").
+		match name {
+			ToolName::WebSearch => {
+				let config = match config {
+					// GoogleSearch does not take any config for now
+					Some(ToolConfig::WebSearch(_config)) => Some(json!({})),
+					// If custom, user knows better
+					Some(ToolConfig::Custom(config)) => Some(config),
+					// For now, none is empty
+					None => None,
+				};
+				Ok(GeminiTool::Builtin(json!({ "googleSearch": config })))
+			}
+			ToolName::Custom(name) => {
+				// Explicit custom tools that intentionally target Gemini builtins by name.
+				if matches!(name.as_str(), "googleSearchRetrieval" | "codeExecution" | "urlContext") {
+					let config = match config {
+						Some(ToolConfig::Custom(config)) => Some(config),
+						Some(ToolConfig::WebSearch(_)) | None => None,
+					};
+					return Ok(GeminiTool::Builtin(json!({ name: config })));
+				}
 
-		// -- if it is a builtin tool
-		if matches!(
-			name_str,
-			"googleSearch" | "googleSearchRetrieval" | "codeExecution" | "urlContext"
-		) {
-			let config = match config {
-				// GoogleSearch does not take any config for now
-				Some(ToolConfig::WebSearch(_config)) => Some(json!({})),
-				// If custom, user knows better
-				Some(ToolConfig::Custom(config)) => Some(config),
-				// For now, none is empty
-				None => None,
-			};
-			Ok(GeminiTool::Builtin(json!({ name_str: config })))
-		}
-		// -- otherwise, user tool
-		else {
-			let mut parameters = schema.unwrap_or(Value::Null);
-			super::openapi_schema::to_openapi_schema(&mut parameters);
-			let parameters = if parameters.is_null() { None } else { Some(parameters) };
-			Ok(GeminiTool::User(json!({
-				"name": name_str,
-				"description": description,
-				"parameters": parameters,
-			})))
+				let mut parameters = schema.unwrap_or(Value::Null);
+				super::openapi_schema::to_openapi_schema(&mut parameters);
+				let parameters = if parameters.is_null() { None } else { Some(parameters) };
+				Ok(GeminiTool::User(json!({
+					"name": name,
+					"description": description,
+					"parameters": parameters,
+				})))
+			}
 		}
 	}
 }
