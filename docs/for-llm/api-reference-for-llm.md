@@ -697,7 +697,8 @@ Variants (updated in v0.6.0): `openai`, `openai_resp`, `gemini`, `anthropic`, `f
   - `WebModelCall { model_iden, webc_error }`: Web call failed (model level).
   - `ChatResponseGeneration { model_iden, request_payload, response_body, cause }`: Error generating ChatResponse.
   - `ChatResponse { model_iden, body }`: Error event in stream.
-  - `StreamParse { model_iden, serde_error }`: Stream data parse failure.
+  - `StreamParse { model_iden, serde_error }`: Stream data parse failure (malformed JSON / undecodable payload only).
+  - `ProviderStream(Box<ProviderStreamError>)`: Successfully decoded OpenAI Responses provider error (`type:error` or `response.failed`). Fields: `model_iden`, `event_type`, `diagnostic_kind`, `code`, `error_type`, `message`, `param`. Not a parse failure.
   - `WebStream { model_iden, cause, error }`: Web stream error.
   - `HttpError { status, canonical_reason, body }`: HTTP error.
   - `Resolver { model_iden, resolver_error }`: Resolver error wrapper.

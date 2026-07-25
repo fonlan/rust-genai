@@ -1,5 +1,6 @@
 use crate::adapter::AdapterKind;
 use crate::chat::ChatRole;
+use crate::stream_diagnostic::OpenAIRespStreamDiagnosticKind;
 use crate::{ModelIden, resolver, webc};
 use derive_more::{Display, From};
 use reqwest::StatusCode;
@@ -111,6 +112,14 @@ Cause:\n{cause}
 		serde_error: serde_json::Error,
 	},
 
+	/// A successfully decoded OpenAI Responses provider error event (`type:error` or
+	/// `response.failed`). This is not a JSON/SSE parse failure — use [`Error::StreamParse`]
+	/// only when the stream payload itself cannot be decoded.
+	///
+	/// Boxed so the overall [`Error`] enum stays within clippy's `result_large_err` budget.
+	#[display("{_0}")]
+	ProviderStream(Box<ProviderStreamError>),
+
 	#[display("Web stream error for model '{model_iden}'.\nCause: {cause}")]
 	WebStream {
 		model_iden: ModelIden,
@@ -175,3 +184,38 @@ Drop the `::` namespace prefix or `ModelSpec::Iden`, or build a Client without \
 impl std::error::Error for Error {}
 
 // endregion: --- Error Boilerplate
+
+/// Structured OpenAI Responses provider stream failure (`type:error` / `response.failed`).
+///
+/// Carries control-flow fields for callers. Bounded/redacted raw frames stay on
+/// [`crate::OpenAIRespStreamDiagnostic`], not here.
+#[derive(Debug, Clone)]
+pub struct ProviderStreamError {
+	pub model_iden: ModelIden,
+	pub event_type: String,
+	pub diagnostic_kind: OpenAIRespStreamDiagnosticKind,
+	pub code: Option<String>,
+	pub error_type: Option<String>,
+	/// Short, safe provider message suitable for Display / UI (not a raw frame dump).
+	pub message: String,
+	pub param: Option<String>,
+}
+
+impl core::fmt::Display for ProviderStreamError {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		write!(
+			f,
+			"Provider stream error for model '{}' (event: {}): {}",
+			self.model_iden, self.event_type, self.message
+		)
+	}
+}
+
+impl std::error::Error for ProviderStreamError {}
+
+impl ProviderStreamError {
+	/// Build a boxed [`Error::ProviderStream`] value.
+	pub fn into_error(self) -> Error {
+		Error::ProviderStream(Box::new(self))
+	}
+}

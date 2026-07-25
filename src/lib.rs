@@ -13,7 +13,7 @@ mod stream_diagnostic;
 // -- Flatten
 pub use client::*;
 pub use common::*;
-pub use error::{BoxError, Error, Result};
+pub use error::{BoxError, Error, ProviderStreamError, Result};
 pub use stream_diagnostic::{
 	OPENAI_RESP_STREAM_DIAGNOSTIC_PAYLOAD_LIMIT_BYTES, OpenAIRespProviderErrorDiagnostic, OpenAIRespStreamDiagnostic,
 	OpenAIRespStreamDiagnosticKind, OpenAIRespStreamDiagnosticPayload, OpenAIRespStreamDiagnostics,

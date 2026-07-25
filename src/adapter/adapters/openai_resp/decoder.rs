@@ -105,7 +105,11 @@ enum RespStreamEvent {
 	ResponseCompleted { response: RespResponse },
 
 	#[serde(rename = "response.failed")]
-	ResponseFailed { response: RespResponse },
+	ResponseFailed {
+		/// Kept for schema validation; provider fields are read from the full event Value.
+		#[serde(rename = "response")]
+		_response: RespResponse,
+	},
 
 	#[serde(rename = "response.incomplete")]
 	ResponseIncomplete { response: RespResponse },
@@ -113,8 +117,9 @@ enum RespStreamEvent {
 	/// Top-level protocol / transport error events observed on the WebSocket API.
 	#[serde(rename = "error")]
 	Error {
-		#[serde(default)]
-		error: Value,
+		/// Kept for schema compatibility; provider fields are read from the full event Value.
+		#[serde(default, rename = "error")]
+		_error: Value,
 	},
 
 	#[serde(other)]
@@ -201,18 +206,41 @@ impl OpenAIRespEventDecoder {
 
 	/// Decode one Responses JSON event object (SSE `data:` line or WebSocket text frame).
 	///
-	/// Returns `Ok(None)` when the event is informational or not yet mapped to a stream event.
+	/// Returns `Ok(None)` when the event is informational, unknown, or not yet mapped to a
+	/// stream event. Successfully decoded provider business failures (`type:error`,
+	/// `response.failed`) return [`Error::ProviderStream`]. Truly unparseable payloads return
+	/// [`Error::StreamParse`] and also record an `invalid_json` diagnostic.
 	pub(crate) fn decode_json(&mut self, data: &str) -> Result<Option<InterStreamEvent>> {
 		if self.done {
 			return Ok(None);
 		}
 
-		let stream_event: RespStreamEvent = match serde_json::from_str(data) {
+		// Keep the full event Value so provider error envelopes can be normalized from nested
+		// `error`, `response.error`, string values, or flat top-level fields (Grok-style).
+		let event_value: Value = match serde_json::from_str(data) {
+			Ok(value) => value,
+			Err(serde_error) => {
+				self.record_diagnostic(
+					OpenAIRespStreamDiagnosticKind::InvalidJson,
+					None,
+					OpenAIRespProviderErrorDiagnostic {
+						message: Some(serde_error.to_string()),
+						..Default::default()
+					},
+					Some(data.as_bytes()),
+					None,
+				);
+				return Err(Error::StreamParse {
+					model_iden: self.options.model_iden.clone(),
+					serde_error,
+				});
+			}
+		};
+
+		let stream_event: RespStreamEvent = match serde_json::from_value(event_value.clone()) {
 			Ok(stream_event) => stream_event,
 			Err(serde_error) => {
-				let event_type = serde_json::from_str::<Value>(data)
-					.ok()
-					.and_then(|value| value.get("type").and_then(Value::as_str).map(ToOwned::to_owned));
+				let event_type = event_value.get("type").and_then(Value::as_str).map(ToOwned::to_owned);
 				self.record_diagnostic(
 					OpenAIRespStreamDiagnosticKind::InvalidJson,
 					event_type,
@@ -223,12 +251,16 @@ impl OpenAIRespEventDecoder {
 					Some(data.as_bytes()),
 					None,
 				);
-				return Ok(None);
+				return Err(Error::StreamParse {
+					model_iden: self.options.model_iden.clone(),
+					serde_error,
+				});
 			}
 		};
 
 		let event_type = stream_event.event_type().to_string();
-		let decoded = self.decode_event(stream_event, data, &event_type);
+		let decoded = self.decode_event(stream_event, data, &event_type, &event_value);
+		// Provider/business failures return Err and must not advance the accepted-event cursor.
 		if decoded.is_ok() {
 			self.last_accepted_event_sequence = Some(self.last_accepted_event_sequence.unwrap_or(0) + 1);
 			self.last_accepted_event_type = Some(event_type);
@@ -276,6 +308,7 @@ impl OpenAIRespEventDecoder {
 		stream_event: RespStreamEvent,
 		raw_payload: &str,
 		event_type: &str,
+		event_value: &Value,
 	) -> Result<Option<InterStreamEvent>> {
 		match stream_event {
 			RespStreamEvent::ResponseCreated { .. } => Ok(None),
@@ -442,25 +475,23 @@ impl OpenAIRespEventDecoder {
 				Ok(Some(InterStreamEvent::End(inter_stream_end)))
 			}
 
-			RespStreamEvent::ResponseFailed { response } => {
+			RespStreamEvent::ResponseFailed { .. } => {
 				self.done = true;
+				let provider_error = extract_provider_error_from_event(event_value);
 				self.record_diagnostic(
 					OpenAIRespStreamDiagnosticKind::ResponseFailed,
 					Some(event_type.to_string()),
-					provider_error_diagnostic(response.error.as_ref()),
+					provider_error.clone(),
 					Some(raw_payload.as_bytes()),
 					None,
 				);
-				let error_msg = response
-					.error
-					.as_ref()
-					.and_then(|e| e.x_get_str("message").ok())
-					.unwrap_or("OpenAI Response Failed");
-
-				Err(Error::StreamParse {
-					model_iden: self.options.model_iden.clone(),
-					serde_error: serde::de::Error::custom(error_msg),
-				})
+				Err(provider_stream_error(
+					self.options.model_iden.clone(),
+					event_type,
+					OpenAIRespStreamDiagnosticKind::ResponseFailed,
+					provider_error,
+					"OpenAI Response Failed",
+				))
 			}
 
 			RespStreamEvent::ResponseIncomplete { response } => {
@@ -482,24 +513,23 @@ impl OpenAIRespEventDecoder {
 				Ok(Some(InterStreamEvent::End(inter_stream_end)))
 			}
 
-			RespStreamEvent::Error { error } => {
+			RespStreamEvent::Error { .. } => {
 				self.done = true;
+				let provider_error = extract_provider_error_from_event(event_value);
 				self.record_diagnostic(
 					OpenAIRespStreamDiagnosticKind::ProviderErrorEvent,
 					Some(event_type.to_string()),
-					provider_error_diagnostic(Some(&error)),
+					provider_error.clone(),
 					Some(raw_payload.as_bytes()),
 					None,
 				);
-				let error_msg = error
-					.x_get_str("message")
-					.ok()
-					.or_else(|| error.as_str())
-					.unwrap_or("OpenAI Responses stream error");
-				Err(Error::StreamParse {
-					model_iden: self.options.model_iden.clone(),
-					serde_error: serde::de::Error::custom(error_msg),
-				})
+				Err(provider_stream_error(
+					self.options.model_iden.clone(),
+					event_type,
+					OpenAIRespStreamDiagnosticKind::ProviderErrorEvent,
+					provider_error,
+					"OpenAI Responses stream error",
+				))
 			}
 
 			RespStreamEvent::Unknown => Ok(None),
@@ -525,7 +555,7 @@ impl OpenAIRespEventDecoder {
 			let (payload, truncated) = diagnostic_payload_from_utf8(text);
 			(Some(payload), truncated)
 		} else {
-			(None, raw_payload.len() > 0)
+			(None, !raw_payload.is_empty())
 		};
 
 		self.diagnostics.record(OpenAIRespStreamDiagnostic {
@@ -544,26 +574,119 @@ impl OpenAIRespEventDecoder {
 	}
 }
 
-fn provider_error_diagnostic(error: Option<&Value>) -> OpenAIRespProviderErrorDiagnostic {
-	let Some(error) = error else {
-		return OpenAIRespProviderErrorDiagnostic::default();
-	};
+fn provider_error_field(value: &Value, name: &str) -> Option<String> {
+	value.get(name).and_then(|field| match field {
+		Value::String(value) => Some(value.clone()),
+		Value::Number(value) => Some(value.to_string()),
+		Value::Bool(value) => Some(value.to_string()),
+		_ => None,
+	})
+}
 
-	let field = |name: &str| {
-		error.get(name).and_then(|value| match value {
-			Value::String(value) => Some(value.clone()),
-			Value::Number(value) => Some(value.to_string()),
-			Value::Bool(value) => Some(value.to_string()),
-			_ => None,
-		})
-	};
-
+fn provider_error_fields_from_object(value: &Value) -> OpenAIRespProviderErrorDiagnostic {
 	OpenAIRespProviderErrorDiagnostic {
-		code: field("code"),
-		error_type: field("type"),
-		message: field("message").or_else(|| error.as_str().map(ToOwned::to_owned)),
-		param: field("param"),
+		code: provider_error_field(value, "code"),
+		error_type: provider_error_field(value, "type"),
+		message: provider_error_field(value, "message").or_else(|| value.as_str().map(ToOwned::to_owned)),
+		param: provider_error_field(value, "param"),
 	}
+}
+
+fn provider_error_fields_from_value(value: &Value) -> Option<OpenAIRespProviderErrorDiagnostic> {
+	match value {
+		Value::Object(_) => Some(provider_error_fields_from_object(value)),
+		Value::String(message) => Some(OpenAIRespProviderErrorDiagnostic {
+			message: Some(message.clone()),
+			..Default::default()
+		}),
+		Value::Null => None,
+		other => {
+			// Numbers/bools/arrays are unexpected but must not panic; surface a short message.
+			Some(OpenAIRespProviderErrorDiagnostic {
+				message: Some(other.to_string()),
+				..Default::default()
+			})
+		}
+	}
+}
+
+/// Normalize provider error fields from a full Responses stream event Value.
+///
+/// Priority:
+/// 1. Nested `error` object / string
+/// 2. Nested `response.error` object / string (`response.failed`)
+/// 3. Flat top-level `code` / `message` / `param` (Grok-style); top-level `type` is the event
+///    discriminator and is not treated as the provider error type
+fn extract_provider_error_from_event(event: &Value) -> OpenAIRespProviderErrorDiagnostic {
+	if let Some(nested) = event.get("error")
+		&& let Some(diagnostic) = provider_error_fields_from_value(nested)
+		&& diagnostic_has_fields(&diagnostic)
+	{
+		return diagnostic;
+	}
+
+	if let Some(response_error) = event.pointer("/response/error")
+		&& let Some(diagnostic) = provider_error_fields_from_value(response_error)
+		&& diagnostic_has_fields(&diagnostic)
+	{
+		return diagnostic;
+	}
+
+	// Flat envelope: keep capacity / rate-limit text from top-level fields.
+	let flat = OpenAIRespProviderErrorDiagnostic {
+		code: provider_error_field(event, "code"),
+		// Do not map event discriminator `type` (e.g. "error") to provider error_type.
+		error_type: provider_error_field(event, "error_type"),
+		message: provider_error_field(event, "message"),
+		param: provider_error_field(event, "param"),
+	};
+	if diagnostic_has_fields(&flat) {
+		return flat;
+	}
+
+	OpenAIRespProviderErrorDiagnostic::default()
+}
+
+fn diagnostic_has_fields(diagnostic: &OpenAIRespProviderErrorDiagnostic) -> bool {
+	diagnostic.code.is_some()
+		|| diagnostic.error_type.is_some()
+		|| diagnostic.message.as_ref().is_some_and(|message| !message.trim().is_empty())
+		|| diagnostic.param.is_some()
+}
+
+fn provider_stream_display_message(provider_error: &OpenAIRespProviderErrorDiagnostic, fallback: &str) -> String {
+	const MAX_CHARS: usize = 512;
+	let raw = provider_error
+		.message
+		.as_deref()
+		.map(str::trim)
+		.filter(|message| !message.is_empty())
+		.unwrap_or(fallback);
+	if raw.chars().count() <= MAX_CHARS {
+		return raw.to_string();
+	}
+	let truncated: String = raw.chars().take(MAX_CHARS).collect();
+	format!("{truncated}…")
+}
+
+fn provider_stream_error(
+	model_iden: ModelIden,
+	event_type: &str,
+	diagnostic_kind: OpenAIRespStreamDiagnosticKind,
+	provider_error: OpenAIRespProviderErrorDiagnostic,
+	fallback_message: &str,
+) -> Error {
+	let message = provider_stream_display_message(&provider_error, fallback_message);
+	crate::ProviderStreamError {
+		model_iden,
+		event_type: event_type.to_string(),
+		diagnostic_kind,
+		code: provider_error.code,
+		error_type: provider_error.error_type,
+		message,
+		param: provider_error.param,
+	}
+	.into_error()
 }
 
 pub(crate) fn inter_stream_event_to_chat(event: InterStreamEvent) -> ChatStreamEvent {
@@ -616,6 +739,34 @@ mod tests {
 		OpenAIRespEventDecoder::from_chat_options(model, &options)
 	}
 
+	fn http_sse_decoder() -> OpenAIRespEventDecoder {
+		let model = ModelIden::new(AdapterKind::OpenAIResp, "gpt-4.1-mini");
+		let options = ChatOptions::default();
+		OpenAIRespEventDecoder::new(model, ChatOptionsSet::default().with_chat_options(Some(&options)))
+	}
+
+	fn assert_provider_stream(
+		error: Error,
+		event_type: &str,
+		diagnostic_kind: OpenAIRespStreamDiagnosticKind,
+		code: Option<&str>,
+		error_type: Option<&str>,
+		message: &str,
+		param: Option<&str>,
+	) {
+		match error {
+			Error::ProviderStream(inner) => {
+				assert_eq!(inner.event_type, event_type);
+				assert_eq!(inner.diagnostic_kind, diagnostic_kind);
+				assert_eq!(inner.code.as_deref(), code);
+				assert_eq!(inner.error_type.as_deref(), error_type);
+				assert_eq!(inner.message, message);
+				assert_eq!(inner.param.as_deref(), param);
+			}
+			other => panic!("expected ProviderStream, got {other:?}"),
+		}
+	}
+
 	#[test]
 	fn websocket_create_payload_strips_stream_and_background() {
 		let http = json!({
@@ -645,10 +796,10 @@ mod tests {
 		}
 
 		let end = decoder
-			.decode_json_to_chat_event(
-				r#"{"type":"response.completed","response":{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt-4.1-mini","output":[],"usage":null}}"#,
-			)
-			.unwrap();
+				.decode_json_to_chat_event(
+					r#"{"type":"response.completed","response":{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"gpt-4.1-mini","output":[],"usage":null}}"#,
+				)
+				.unwrap();
 		match end {
 			Some(ChatStreamEvent::End(stream_end)) => {
 				assert_eq!(stream_end.captured_response_id.as_deref(), Some("resp_1"));
@@ -660,11 +811,78 @@ mod tests {
 	}
 
 	#[test]
-	fn decoder_maps_top_level_error() {
+	fn decoder_maps_openai_nested_server_error_to_provider_stream() {
 		let mut decoder = decoder();
-		let err = decoder.decode_json_to_chat_event(r#"{"type":"error","error":{"message":"nope"}}"#);
-		assert!(err.is_err());
+		let err = decoder
+				.decode_json_to_chat_event(
+					r#"{"type":"error","error":{"code":"server_error","type":"server_error","message":"The server had an error","param":null}}"#,
+				)
+				.expect_err("nested provider error must not look like a parse failure");
+		let display = err.to_string();
+		assert!(!display.contains("Failed to parse stream data"));
+		assert!(display.contains("The server had an error"));
+
+		assert_provider_stream(
+			err,
+			"error",
+			OpenAIRespStreamDiagnosticKind::ProviderErrorEvent,
+			Some("server_error"),
+			Some("server_error"),
+			"The server had an error",
+			None,
+		);
 		assert!(decoder.is_done());
+		let diagnostic = decoder.diagnostics().latest().expect("diagnostic");
+		assert_eq!(diagnostic.kind, OpenAIRespStreamDiagnosticKind::ProviderErrorEvent);
+		assert_eq!(
+			diagnostic.provider_error.message.as_deref(),
+			Some("The server had an error")
+		);
+		assert_eq!(diagnostic.provider_error.code.as_deref(), Some("server_error"));
+	}
+
+	#[test]
+	fn decoder_maps_grok_flat_capacity_error_to_provider_stream() {
+		let mut decoder = decoder();
+		let capacity_message = "The engine is currently overloaded, please try again later (capacity)";
+		let payload =
+			format!(r#"{{"type":"error","code":"capacity_exceeded","message":"{capacity_message}","param":"model"}}"#);
+		let err = decoder
+			.decode_json_to_chat_event(&payload)
+			.expect_err("flat provider error must surface capacity text");
+
+		assert_provider_stream(
+			err,
+			"error",
+			OpenAIRespStreamDiagnosticKind::ProviderErrorEvent,
+			Some("capacity_exceeded"),
+			None,
+			capacity_message,
+			Some("model"),
+		);
+		let diagnostic = decoder.diagnostics().latest().expect("diagnostic");
+		assert_eq!(diagnostic.provider_error.code.as_deref(), Some("capacity_exceeded"));
+		assert_eq!(diagnostic.provider_error.message.as_deref(), Some(capacity_message));
+		// Event discriminator must not be mistaken for provider error type.
+		assert_eq!(diagnostic.provider_error.error_type, None);
+	}
+
+	#[test]
+	fn decoder_maps_string_error_to_provider_stream() {
+		let mut decoder = decoder();
+		let err = decoder
+			.decode_json_to_chat_event(r#"{"type":"error","error":"plain string failure"}"#)
+			.expect_err("string error envelope");
+
+		assert_provider_stream(
+			err,
+			"error",
+			OpenAIRespStreamDiagnosticKind::ProviderErrorEvent,
+			None,
+			None,
+			"plain string failure",
+			None,
+		);
 	}
 
 	#[test]
@@ -675,10 +893,19 @@ mod tests {
 			.expect("created event should be accepted");
 
 		let error = decoder.decode_json_to_chat_event(
-			r#"{"type":"response.failed","response":{"id":"resp_1","status":"failed","model":"gpt-4.1-mini","error":{"code":"rate_limit","type":"rate_limit_error","message":"retry later","param":"model"}}}"#,
-		);
+				r#"{"type":"response.failed","response":{"id":"resp_1","status":"failed","model":"gpt-4.1-mini","error":{"code":"rate_limit","type":"rate_limit_error","message":"retry later","param":"model"}}}"#,
+			);
 
-		assert!(error.is_err());
+		let err = error.expect_err("response.failed is a provider stream error");
+		assert_provider_stream(
+			err,
+			"response.failed",
+			OpenAIRespStreamDiagnosticKind::ResponseFailed,
+			Some("rate_limit"),
+			Some("rate_limit_error"),
+			"retry later",
+			Some("model"),
+		);
 		assert_eq!(
 			decoder.diagnostics().latest(),
 			Some(OpenAIRespStreamDiagnostic {
@@ -718,15 +945,16 @@ mod tests {
 	}
 
 	#[test]
-	fn decoder_captures_invalid_json_without_logging_the_payload() {
+	fn decoder_returns_stream_parse_for_malformed_json_with_invalid_json_diagnostic() {
 		let mut decoder = decoder();
 		let payload = "{not-json";
 
-		let event = decoder
+		let error = decoder
 			.decode_json_to_chat_event(payload)
-			.expect("invalid events retain the existing skip behavior");
+			.expect_err("malformed JSON must surface as StreamParse");
 
-		assert!(event.is_none());
+		assert!(matches!(error, Error::StreamParse { .. }));
+		assert!(error.to_string().contains("Failed to parse stream data"));
 		let diagnostic = decoder.diagnostics().latest().expect("diagnostic");
 		assert_eq!(diagnostic.kind, OpenAIRespStreamDiagnosticKind::InvalidJson);
 		assert_eq!(diagnostic.transport, OpenAIRespStreamTransport::WebSocket);
@@ -735,6 +963,62 @@ mod tests {
 			diagnostic.payload,
 			Some(OpenAIRespStreamDiagnosticPayload::Utf8Excerpt { value }) if value == payload
 		));
+	}
+
+	#[test]
+	fn decoder_ignores_unknown_but_well_formed_events() {
+		let mut decoder = decoder();
+		let event = decoder
+			.decode_json_to_chat_event(r#"{"type":"response.custom_future_event","foo":1}"#)
+			.expect("unknown complete events stay backward compatible");
+		assert!(event.is_none());
+		assert!(decoder.diagnostics().latest().is_none());
+		assert!(!decoder.is_done());
+	}
+
+	#[test]
+	fn http_sse_and_websocket_decoders_share_provider_error_classification() {
+		let payload = r#"{"type":"error","error":{"code":"server_error","type":"server_error","message":"boom"}}"#;
+
+		let mut ws = decoder();
+		let mut http = http_sse_decoder();
+		let ws_err = ws.decode_json_to_chat_event(payload).expect_err("ws");
+		let http_err = http.decode_json_to_chat_event(payload).expect_err("http");
+
+		assert_provider_stream(
+			ws_err,
+			"error",
+			OpenAIRespStreamDiagnosticKind::ProviderErrorEvent,
+			Some("server_error"),
+			Some("server_error"),
+			"boom",
+			None,
+		);
+		assert_provider_stream(
+			http_err,
+			"error",
+			OpenAIRespStreamDiagnosticKind::ProviderErrorEvent,
+			Some("server_error"),
+			Some("server_error"),
+			"boom",
+			None,
+		);
+		assert_eq!(
+			ws.diagnostics().latest().map(|d| d.kind),
+			Some(OpenAIRespStreamDiagnosticKind::ProviderErrorEvent)
+		);
+		assert_eq!(
+			http.diagnostics().latest().map(|d| d.kind),
+			Some(OpenAIRespStreamDiagnosticKind::ProviderErrorEvent)
+		);
+		assert_eq!(
+			ws.diagnostics().latest().map(|d| d.transport),
+			Some(OpenAIRespStreamTransport::WebSocket)
+		);
+		assert_eq!(
+			http.diagnostics().latest().map(|d| d.transport),
+			Some(OpenAIRespStreamTransport::HttpSse)
+		);
 	}
 
 	#[test]
@@ -750,5 +1034,38 @@ mod tests {
 		let diagnostic = decoder.diagnostics().latest().expect("diagnostic");
 		assert_eq!(diagnostic.kind, OpenAIRespStreamDiagnosticKind::UnexpectedEof);
 		assert_eq!(diagnostic.previous_event_type.as_deref(), Some("response.created"));
+	}
+
+	#[test]
+	fn extract_provider_error_prefers_nested_object_over_flat_fields() {
+		let event = json!({
+			"type": "error",
+			"code": "flat_code",
+			"message": "flat message",
+			"error": {
+				"code": "nested_code",
+				"type": "nested_type",
+				"message": "nested message",
+				"param": "nested_param"
+			}
+		});
+		let diagnostic = extract_provider_error_from_event(&event);
+		assert_eq!(diagnostic.code.as_deref(), Some("nested_code"));
+		assert_eq!(diagnostic.error_type.as_deref(), Some("nested_type"));
+		assert_eq!(diagnostic.message.as_deref(), Some("nested message"));
+		assert_eq!(diagnostic.param.as_deref(), Some("nested_param"));
+	}
+
+	#[test]
+	fn provider_stream_display_omits_raw_payload_and_stays_short() {
+		let long = "x".repeat(600);
+		let diagnostic = OpenAIRespProviderErrorDiagnostic {
+			message: Some(long.clone()),
+			..Default::default()
+		};
+		let message = provider_stream_display_message(&diagnostic, "fallback");
+		assert!(message.chars().count() <= 513);
+		assert!(message.ends_with('…'));
+		assert!(!message.contains("api_key"));
 	}
 }
